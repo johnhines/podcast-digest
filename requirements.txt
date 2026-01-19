@@ -1,0 +1,48 @@
+# =============================================================================
+# Podcast Digest Dependencies
+# =============================================================================
+# Install with: pip install -r requirements.txt
+# Requires Python 3.11+
+
+# -----------------------------------------------------------------------------
+# Spotify API
+# -----------------------------------------------------------------------------
+spotipy>=2.24.0                 # Spotify Web API wrapper with PKCE support
+
+# -----------------------------------------------------------------------------
+# Audio Transcription
+# -----------------------------------------------------------------------------
+openai-whisper>=20240930        # OpenAI Whisper for local transcription
+# Alternative: faster-whisper>=1.0.0  # CTranslate2-based, 4x faster on CPU
+
+# -----------------------------------------------------------------------------
+# LLM Integration
+# -----------------------------------------------------------------------------
+anthropic>=0.40.0               # Claude API SDK
+
+# -----------------------------------------------------------------------------
+# CLI and Display
+# -----------------------------------------------------------------------------
+typer>=0.15.0                   # Modern CLI framework
+rich>=13.9.0                    # Beautiful terminal output
+
+# -----------------------------------------------------------------------------
+# Configuration and Validation
+# -----------------------------------------------------------------------------
+pydantic>=2.10.0                # Data validation
+pydantic-settings>=2.6.0        # Settings management from env/files
+python-dotenv>=1.0.1            # Load .env files
+
+# -----------------------------------------------------------------------------
+# Audio Processing (Whisper dependencies)
+# -----------------------------------------------------------------------------
+# ffmpeg-python>=0.2.0          # FFmpeg bindings (optional, Whisper uses CLI)
+# Note: FFmpeg must be installed separately: brew install ffmpeg (macOS)
+
+# -----------------------------------------------------------------------------
+# Development Dependencies (optional)
+# -----------------------------------------------------------------------------
+# pytest>=8.0.0
+# pytest-asyncio>=0.24.0
+# ruff>=0.8.0                   # Fast Python linter
+# mypy>=1.13.0                  # Static type checking
