@@ -17,7 +17,6 @@ Example usage:
 from __future__ import annotations
 
 import time
-from functools import wraps
 from pathlib import Path
 from typing import Any, Callable, Optional, TypeVar
 
@@ -33,7 +32,7 @@ from podcast_digest.config import Settings
 from podcast_digest.models.episode import Episode
 from podcast_digest.models.show import Show
 
-# Type variable for generic retry decorator
+# Type variable for generic retry logic
 T = TypeVar("T")
 
 # Rich console for beautiful output
@@ -60,83 +59,77 @@ class SpotifyRateLimitError(Exception):
         super().__init__(f"Rate limited. Retry after {retry_after} seconds.")
 
 
-def with_retry(
+def retry_api_call(
+    func: Callable[..., T],
     max_retries: int = 3,
     base_delay: float = 1.0,
     max_delay: float = 60.0,
     exponential_base: float = 2.0,
-) -> Callable[[Callable[..., T]], Callable[..., T]]:
+) -> T:
     """
-    Decorator for retrying API calls with exponential backoff.
+    Retry API calls with exponential backoff.
 
     Handles rate limiting (HTTP 429) and transient errors gracefully.
-    Uses exponential backoff with jitter to avoid thundering herd.
+    Uses exponential backoff to avoid thundering herd.
 
     Args:
+        func: Function to retry.
         max_retries: Maximum number of retry attempts.
         base_delay: Initial delay between retries in seconds.
         max_delay: Maximum delay cap in seconds.
         exponential_base: Base for exponential backoff calculation.
 
     Returns:
-        Decorated function with retry logic.
+        Result of the function call.
     """
+    last_exception: Optional[Exception] = None
 
-    def decorator(func: Callable[..., T]) -> Callable[..., T]:
-        @wraps(func)
-        def wrapper(*args: Any, **kwargs: Any) -> T:
-            last_exception: Optional[Exception] = None
+    for attempt in range(max_retries + 1):
+        try:
+            return func()
 
-            for attempt in range(max_retries + 1):
-                try:
-                    return func(*args, **kwargs)
+        except spotipy.SpotifyException as e:
+            last_exception = e
 
-                except spotipy.SpotifyException as e:
-                    last_exception = e
+            # Handle rate limiting (HTTP 429)
+            if e.http_status == 429:
+                retry_after = int(e.headers.get("Retry-After", base_delay))
+                console.print(
+                    f"[yellow]Rate limited. Waiting {retry_after}s...[/yellow]"
+                )
+                time.sleep(retry_after)
+                continue
 
-                    # Handle rate limiting (HTTP 429)
-                    if e.http_status == 429:
-                        retry_after = int(e.headers.get("Retry-After", base_delay))
-                        console.print(
-                            f"[yellow]Rate limited. Waiting {retry_after}s...[/yellow]"
-                        )
-                        time.sleep(retry_after)
-                        continue
+            # Handle server errors (5xx) with retry
+            if 500 <= e.http_status < 600:
+                if attempt < max_retries:
+                    delay = min(
+                        base_delay * (exponential_base**attempt), max_delay
+                    )
+                    console.print(
+                        f"[yellow]Server error. Retrying in {delay:.1f}s...[/yellow]"
+                    )
+                    time.sleep(delay)
+                    continue
 
-                    # Handle server errors (5xx) with retry
-                    if 500 <= e.http_status < 600:
-                        if attempt < max_retries:
-                            delay = min(
-                                base_delay * (exponential_base**attempt), max_delay
-                            )
-                            console.print(
-                                f"[yellow]Server error. Retrying in {delay:.1f}s...[/yellow]"
-                            )
-                            time.sleep(delay)
-                            continue
+            # Don't retry client errors (4xx except 429)
+            raise SpotifyAPIError(f"Spotify API error: {e.msg}") from e
 
-                    # Don't retry client errors (4xx except 429)
-                    raise SpotifyAPIError(f"Spotify API error: {e.msg}") from e
+        except Exception as e:
+            last_exception = e
+            if attempt < max_retries:
+                delay = min(base_delay * (exponential_base**attempt), max_delay)
+                console.print(
+                    f"[yellow]Error: {e}. Retrying in {delay:.1f}s...[/yellow]"
+                )
+                time.sleep(delay)
+                continue
+            raise
 
-                except Exception as e:
-                    last_exception = e
-                    if attempt < max_retries:
-                        delay = min(base_delay * (exponential_base**attempt), max_delay)
-                        console.print(
-                            f"[yellow]Error: {e}. Retrying in {delay:.1f}s...[/yellow]"
-                        )
-                        time.sleep(delay)
-                        continue
-                    raise
-
-            # Should not reach here, but just in case
-            if last_exception:
-                raise last_exception
-            raise SpotifyAPIError("Max retries exceeded")
-
-        return wrapper
-
-    return decorator
+    # Should not reach here, but just in case
+    if last_exception:
+        raise last_exception
+    raise SpotifyAPIError("Max retries exceeded")
 
 
 class SpotifyClient:
@@ -295,7 +288,6 @@ class SpotifyClient:
     # Saved Shows (Podcasts)
     # -------------------------------------------------------------------------
 
-    @with_retry(max_retries=3)
     def get_saved_shows(
         self,
         limit: Optional[int] = None,
@@ -313,63 +305,65 @@ class SpotifyClient:
         Returns:
             List of Show objects with full metadata.
         """
-        client = self._get_client()
-        shows: list[Show] = []
-        offset = 0
-        page_size = 50  # Spotify's max per request
+        def _fetch() -> list[Show]:
+            client = self._get_client()
+            shows: list[Show] = []
+            offset = 0
+            page_size = 50  # Spotify's max per request
 
-        with Progress(
-            SpinnerColumn(),
-            TextColumn("[progress.description]{task.description}"),
-            console=console,
-            disable=not show_progress,
-        ) as progress:
-            task = progress.add_task("Fetching saved shows...", total=None)
+            with Progress(
+                SpinnerColumn(),
+                TextColumn("[progress.description]{task.description}"),
+                console=console,
+                disable=not show_progress,
+            ) as progress:
+                task = progress.add_task("Fetching saved shows...", total=None)
 
-            while True:
-                # Respect limit if specified
-                fetch_limit = page_size
-                if limit is not None:
-                    remaining = limit - len(shows)
-                    if remaining <= 0:
+                while True:
+                    # Respect limit if specified
+                    fetch_limit = page_size
+                    if limit is not None:
+                        remaining = limit - len(shows)
+                        if remaining <= 0:
+                            break
+                        fetch_limit = min(page_size, remaining)
+
+                    results = client.current_user_saved_shows(
+                        limit=fetch_limit, offset=offset
+                    )
+                    items = results.get("items", [])
+
+                    if not items:
                         break
-                    fetch_limit = min(page_size, remaining)
 
-                results = client.current_user_saved_shows(
-                    limit=fetch_limit, offset=offset
-                )
-                items = results.get("items", [])
+                    for item in items:
+                        show_data = item.get("show", {})
+                        added_at = item.get("added_at")
+                        shows.append(Show.from_spotify_data(show_data, added_at=added_at))
 
-                if not items:
-                    break
+                    progress.update(task, description=f"Fetched {len(shows)} shows...")
 
-                for item in items:
-                    show_data = item.get("show", {})
-                    added_at = item.get("added_at")
-                    shows.append(Show.from_spotify_data(show_data, added_at=added_at))
+                    # Check if there are more pages
+                    if results.get("next") is None:
+                        break
 
-                progress.update(task, description=f"Fetched {len(shows)} shows...")
+                    offset += len(items)
 
-                # Check if there are more pages
-                if results.get("next") is None:
-                    break
+                    # Stop if we've reached the requested limit
+                    if limit is not None and len(shows) >= limit:
+                        break
 
-                offset += len(items)
+            if show_progress:
+                console.print(f"[green]Found {len(shows)} saved shows.[/green]")
 
-                # Stop if we've reached the requested limit
-                if limit is not None and len(shows) >= limit:
-                    break
+            return shows
 
-        if show_progress:
-            console.print(f"[green]Found {len(shows)} saved shows.[/green]")
-
-        return shows
+        return retry_api_call(_fetch, max_retries=3)
 
     # -------------------------------------------------------------------------
     # Saved Episodes
     # -------------------------------------------------------------------------
 
-    @with_retry(max_retries=3)
     def get_saved_episodes(
         self,
         limit: int = 50,
@@ -385,57 +379,59 @@ class SpotifyClient:
         Returns:
             List of Episode objects with full metadata including resume_point.
         """
-        client = self._get_client()
-        episodes: list[Episode] = []
-        offset = 0
-        page_size = 50  # Spotify's max per request
+        def _fetch() -> list[Episode]:
+            client = self._get_client()
+            episodes: list[Episode] = []
+            offset = 0
+            page_size = 50  # Spotify's max per request
 
-        with Progress(
-            SpinnerColumn(),
-            TextColumn("[progress.description]{task.description}"),
-            console=console,
-            disable=not show_progress,
-        ) as progress:
-            task = progress.add_task("Fetching saved episodes...", total=None)
+            with Progress(
+                SpinnerColumn(),
+                TextColumn("[progress.description]{task.description}"),
+                console=console,
+                disable=not show_progress,
+            ) as progress:
+                task = progress.add_task("Fetching saved episodes...", total=None)
 
-            while len(episodes) < limit:
-                fetch_limit = min(page_size, limit - len(episodes))
+                while len(episodes) < limit:
+                    fetch_limit = min(page_size, limit - len(episodes))
 
-                results = client.current_user_saved_episodes(
-                    limit=fetch_limit, offset=offset
-                )
-                items = results.get("items", [])
+                    results = client.current_user_saved_episodes(
+                        limit=fetch_limit, offset=offset
+                    )
+                    items = results.get("items", [])
 
-                if not items:
-                    break
+                    if not items:
+                        break
 
-                for item in items:
-                    episode_data = item.get("episode", {})
-                    added_at = item.get("added_at")
-                    episodes.append(
-                        Episode.from_spotify_data(episode_data, added_at=added_at)
+                    for item in items:
+                        episode_data = item.get("episode", {})
+                        added_at = item.get("added_at")
+                        episodes.append(
+                            Episode.from_spotify_data(episode_data, added_at=added_at)
+                        )
+
+                    progress.update(
+                        task, description=f"Fetched {len(episodes)} episodes..."
                     )
 
-                progress.update(
-                    task, description=f"Fetched {len(episodes)} episodes..."
-                )
+                    # Check if there are more pages
+                    if results.get("next") is None:
+                        break
 
-                # Check if there are more pages
-                if results.get("next") is None:
-                    break
+                    offset += len(items)
 
-                offset += len(items)
+            if show_progress:
+                console.print(f"[green]Found {len(episodes)} saved episodes.[/green]")
 
-        if show_progress:
-            console.print(f"[green]Found {len(episodes)} saved episodes.[/green]")
+            return episodes
 
-        return episodes
+        return retry_api_call(_fetch, max_retries=3)
 
     # -------------------------------------------------------------------------
     # Show Episodes
     # -------------------------------------------------------------------------
 
-    @with_retry(max_retries=3)
     def get_show_episodes(
         self,
         show_id: str,
@@ -453,52 +449,54 @@ class SpotifyClient:
         Returns:
             List of Episode objects (newest first).
         """
-        client = self._get_client()
-        episodes: list[Episode] = []
-        offset = 0
-        page_size = 50
+        def _fetch() -> list[Episode]:
+            client = self._get_client()
+            episodes: list[Episode] = []
+            offset = 0
+            page_size = 50
 
-        with Progress(
-            SpinnerColumn(),
-            TextColumn("[progress.description]{task.description}"),
-            console=console,
-            disable=not show_progress,
-        ) as progress:
-            task = progress.add_task(f"Fetching episodes for show...", total=None)
+            with Progress(
+                SpinnerColumn(),
+                TextColumn("[progress.description]{task.description}"),
+                console=console,
+                disable=not show_progress,
+            ) as progress:
+                task = progress.add_task(f"Fetching episodes for show...", total=None)
 
-            while len(episodes) < limit:
-                fetch_limit = min(page_size, limit - len(episodes))
+                while len(episodes) < limit:
+                    fetch_limit = min(page_size, limit - len(episodes))
 
-                results = client.show_episodes(
-                    show_id, limit=fetch_limit, offset=offset
-                )
-                items = results.get("items", [])
+                    results = client.show_episodes(
+                        show_id, limit=fetch_limit, offset=offset
+                    )
+                    items = results.get("items", [])
 
-                if not items:
-                    break
+                    if not items:
+                        break
 
-                for item in items:
-                    episodes.append(Episode.from_spotify_data(item))
+                    for item in items:
+                        episodes.append(Episode.from_spotify_data(item))
 
-                progress.update(
-                    task, description=f"Fetched {len(episodes)} episodes..."
-                )
+                    progress.update(
+                        task, description=f"Fetched {len(episodes)} episodes..."
+                    )
 
-                if results.get("next") is None:
-                    break
+                    if results.get("next") is None:
+                        break
 
-                offset += len(items)
+                    offset += len(items)
 
-        if show_progress:
-            console.print(f"[green]Found {len(episodes)} episodes.[/green]")
+            if show_progress:
+                console.print(f"[green]Found {len(episodes)} episodes.[/green]")
 
-        return episodes
+            return episodes
+
+        return retry_api_call(_fetch, max_retries=3)
 
     # -------------------------------------------------------------------------
     # Episode Details
     # -------------------------------------------------------------------------
 
-    @with_retry(max_retries=3)
     def get_episode_metadata(self, episode_id: str) -> Optional[Episode]:
         """
         Fetch full details for a specific episode including resume_point.
@@ -509,18 +507,20 @@ class SpotifyClient:
         Returns:
             Episode object with full metadata, or None if not found.
         """
-        client = self._get_client()
+        def _fetch() -> Optional[Episode]:
+            client = self._get_client()
 
-        try:
-            episode_data = client.episode(episode_id)
-            return Episode.from_spotify_data(episode_data)
-        except spotipy.SpotifyException as e:
-            if e.http_status == 404:
-                console.print(f"[yellow]Episode not found: {episode_id}[/yellow]")
-                return None
-            raise
+            try:
+                episode_data = client.episode(episode_id)
+                return Episode.from_spotify_data(episode_data)
+            except spotipy.SpotifyException as e:
+                if e.http_status == 404:
+                    console.print(f"[yellow]Episode not found: {episode_id}[/yellow]")
+                    return None
+                raise
 
-    @with_retry(max_retries=3)
+        return retry_api_call(_fetch, max_retries=3)
+
     def get_episodes_batch(self, episode_ids: list[str]) -> list[Episode]:
         """
         Fetch multiple episodes in a single API call (max 50).
@@ -540,19 +540,21 @@ class SpotifyClient:
             )
             episode_ids = episode_ids[:50]
 
-        client = self._get_client()
-        results = client.episodes(episode_ids)
-        episodes = results.get("episodes", [])
+        def _fetch() -> list[Episode]:
+            client = self._get_client()
+            results = client.episodes(episode_ids)
+            episodes = results.get("episodes", [])
 
-        return [
-            Episode.from_spotify_data(ep) for ep in episodes if ep is not None
-        ]
+            return [
+                Episode.from_spotify_data(ep) for ep in episodes if ep is not None
+            ]
+
+        return retry_api_call(_fetch, max_retries=3)
 
     # -------------------------------------------------------------------------
     # Playback Queue (Optional Feature)
     # -------------------------------------------------------------------------
 
-    @with_retry(max_retries=3)
     def get_playback_queue(self) -> dict[str, Any]:
         """
         Get current playback queue (requires active Spotify session).
@@ -563,35 +565,38 @@ class SpotifyClient:
             Dict containing 'currently_playing' and 'queue' items.
             Returns empty dict if no active session.
         """
-        client = self._get_client()
+        def _fetch() -> dict[str, Any]:
+            client = self._get_client()
 
-        try:
-            queue_data = client.queue()
+            try:
+                queue_data = client.queue()
 
-            # Parse currently playing if it's an episode
-            currently_playing = None
-            if queue_data.get("currently_playing"):
-                cp = queue_data["currently_playing"]
-                if cp.get("type") == "episode":
-                    currently_playing = Episode.from_spotify_data(cp)
+                # Parse currently playing if it's an episode
+                currently_playing = None
+                if queue_data.get("currently_playing"):
+                    cp = queue_data["currently_playing"]
+                    if cp.get("type") == "episode":
+                        currently_playing = Episode.from_spotify_data(cp)
 
-            # Parse queue items that are episodes
-            queue_episodes = []
-            for item in queue_data.get("queue", []):
-                if item.get("type") == "episode":
-                    queue_episodes.append(Episode.from_spotify_data(item))
+                # Parse queue items that are episodes
+                queue_episodes = []
+                for item in queue_data.get("queue", []):
+                    if item.get("type") == "episode":
+                        queue_episodes.append(Episode.from_spotify_data(item))
 
-            return {
-                "currently_playing": currently_playing,
-                "queue": queue_episodes,
-                "raw": queue_data,  # Include raw data for debugging
-            }
+                return {
+                    "currently_playing": currently_playing,
+                    "queue": queue_episodes,
+                    "raw": queue_data,  # Include raw data for debugging
+                }
 
-        except spotipy.SpotifyException as e:
-            if e.http_status == 204:
-                # No active device
-                return {"currently_playing": None, "queue": [], "raw": None}
-            raise
+            except spotipy.SpotifyException as e:
+                if e.http_status == 204:
+                    # No active device
+                    return {"currently_playing": None, "queue": [], "raw": None}
+                raise
+
+        return retry_api_call(_fetch, max_retries=3)
 
     # -------------------------------------------------------------------------
     # Display Helpers

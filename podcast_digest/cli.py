@@ -19,7 +19,6 @@ app = typer.Typer(
 console = Console()
 
 
-@app.command()
 def episodes(
     limit: int = typer.Option(20, "--limit", "-l", help="Number of episodes to fetch"),
     offset: int = typer.Option(0, "--offset", "-o", help="Offset for pagination"),
@@ -52,7 +51,6 @@ def episodes(
     console.print(table)
 
 
-@app.command()
 def transcribe(
     audio_file: Path = typer.Argument(..., help="Path to audio file to transcribe"),
     output: Optional[Path] = typer.Option(None, "--output", "-o", help="Output file path"),
@@ -81,7 +79,6 @@ def transcribe(
     console.print(f"\n[dim]Detected language: {result.language}[/dim]")
 
 
-@app.command()
 def summarize(
     transcript_file: Path = typer.Argument(..., help="Path to transcript file"),
     podcast_name: Optional[str] = typer.Option(None, "--podcast", "-p", help="Podcast name"),
@@ -114,7 +111,6 @@ def summarize(
         console.print(summary)
 
 
-@app.command()
 def config() -> None:
     """Show current configuration."""
     settings = get_settings()
@@ -131,6 +127,13 @@ def config() -> None:
     table.add_row("Data Directory", str(settings.data_dir))
 
     console.print(table)
+
+
+# Register commands manually without decorators
+app.command()(episodes)
+app.command()(transcribe)
+app.command()(summarize)
+app.command()(config)
 
 
 if __name__ == "__main__":
